@@ -1,0 +1,90 @@
+name: build-lib
+
+on:
+  schedule:
+    - cron: '0 19 * * *'      # UTC 19:00 = 北京 03:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-lib
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 1. 从 Cloudflare KV 拉各客户端上报的补库批次（api.cloudflare.com，国内可达）
+      - name: 拉取上报数据
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN:  ${{ secrets.CF_API_TOKEN }}
+          KV_NAMESPACE:  ${{ secrets.KV_NAMESPACE }}
+        run: python tools/fetch.py raw.jsonl keys.txt
+
+      # 2. 合并进历史基线（基线免校验，上报数据过正则）
+      - name: 合并去重
+        run: python tools/merge.py raw.jsonl data/lib.jsonl state/lib.jsonl state/flat.jsonl
+
+      # 3. 打包加密库（XXTEA，头 DJLF + ver + bodyLen + IV）
+      - name: 生成加密库
+        run: python tools/mkbin.py state/lib.jsonl vip_folder.bin
+
+      # 4. 内容没变就不发版，避免版本号无意义递增
+      - name: 判断是否有新数据
+        id: diff
+        run: |
+          set -e
+          OLD=$(python -c "import json;print(json.load(open('pointer.json')).get('md5',''))" 2>/dev/null || echo "")
+          NEW=$(md5sum vip_folder.bin | cut -d' ' -f1 | tr 'a-z' 'A-Z')
+          echo "old=$OLD new=$NEW"
+          if [ "$OLD" = "$NEW" ]; then echo "changed=0" >> $GITHUB_OUTPUT; else echo "changed=1" >> $GITHUB_OUTPUT; fi
+
+      # 5. 发布：版本化文件 + pointer + 覆盖兼容文件 + 清理 30 天前历史包
+      - name: 发布新版本
+        if: steps.diff.outputs.changed == '1'
+        run: |
+          set -e
+          VER="$(date -u +%Y%m%d)-$(git rev-list --count HEAD)"
+          cp vip_folder.bin "vip_folder_${VER}.bin"
+          python tools/pointer.py "$VER" "vip_folder_${VER}.bin" "${GITHUB_REPOSITORY}" state/flat.jsonl
+          cp "vip_folder_${VER}.bin" vip_folder.bin
+          find . -maxdepth 1 -name 'vip_folder_*.bin' -mtime +30 -delete
+          echo "VER=${VER}" >> $GITHUB_ENV
+
+      # 6. 提交推送（同时把累积基线落盘，供下次基线使用）
+      - name: 提交
+        if: steps.diff.outputs.changed == '1'
+        run: |
+          set -e
+          cp state/lib.jsonl data/lib.jsonl
+          git config user.name  "djlib-bot"
+          git config user.email "djlib-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "无变化，跳过提交"
+            echo "PUSHED=0" >> $GITHUB_ENV
+          else
+            git commit -m "lib ${VER} ($(python -c "import json;print(json.load(open('pointer.json'))['count'])" 条)"
+            git push
+            echo "PUSHED=1" >> $GITHUB_ENV
+          fi
+
+      # 7. 推送成功后才删除 KV 里已消费的 key；失败则保留，下次重拉（幂等，重复无害）
+      - name: 确认消费
+        if: steps.diff.outputs.changed == '1' && env.PUSHED == '1'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN:  ${{ secrets.CF_API_TOKEN }}
+          KV_NAMESPACE:  ${{ secrets.KV_NAMESPACE }}
+        run: python tools/ack.py keys.txt
