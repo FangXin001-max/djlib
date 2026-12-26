@@ -9,6 +9,8 @@
 import json, os, re, sys
 
 RE = re.compile(r"^(20\d{6})-([0-9a-f]{7,64})(-VIP)?$", re.I)
+# 上传型目录段：up + 6~9 位数字（可带子目录号），-VIP 可选
+UP = re.compile(r"^up(\d{6,9})(-VIP)?$", re.I)
 IN_RAW = sys.argv[1] if len(sys.argv) > 1 else "raw.jsonl"
 HIST = sys.argv[2] if len(sys.argv) > 2 else "data/lib.jsonl"
 OUT_ALL = sys.argv[3] if len(sys.argv) > 3 else "state/lib.jsonl"
@@ -17,9 +19,13 @@ OUT_FLAT = sys.argv[4] if len(sys.argv) > 4 else "state/flat.jsonl"
 
 def parse(folder):
     m = RE.match(folder)
-    if not m:
-        return None
-    return (int(m.group(1)), 1 if m.group(3) else 0, m.group(2).lstrip("0"), folder)
+    if m:
+        return (int(m.group(1)), 1 if m.group(3) else 0, m.group(2).lstrip("0"), folder)
+    m = UP.match(folder)
+    if m:
+        # 上传型没有日期，排序键按最早处理，不影响发布的全量 pairs
+        return (0, 1 if m.group(2) else 0, m.group(1), folder)
+    return None
 
 
 def load(path, strict):
